@@ -23,6 +23,14 @@ MONTHS = "ינואר פברואר מרץ אפריל מאי יוני יולי א�
 PETITION = (Path(__file__).parent / "petition.txt").read_text(encoding="utf-8")
 app = FastAPI()
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["GET", "POST"], allow_headers=["Content-Type"])
+
+@app.middleware("http")
+async def hide_yemot_secrets_from_access_log(request: Request, call_next):
+    # שומרים את הפרמטרים בזיכרון הבקשה ומסתירים את query string מלוג הגישה של Uvicorn.
+    if request.url.path in ("/yemot", "/report") and request.scope.get("query_string"):
+        request.scope.setdefault("state", {})["yemot_query_params"] = dict(request.query_params)
+        request.scope["query_string"] = b""
+    return await call_next(request)
 YEMOT_TOKEN = os.environ["YEMOT_TOKEN"]
 STREETS = list(dict.fromkeys(
     x.strip() for x in (Path(__file__).parent / "streets.txt").read_text(encoding="utf-8-sig").splitlines()
@@ -229,7 +237,7 @@ def handle(p):
 
 @app.api_route("/yemot", methods=["GET", "POST"])
 async def yemot(request: Request):
-    p = dict(request.query_params)
+    p = dict(request.scope.get("state", {}).get("yemot_query_params", request.query_params))
     if request.method == "POST":
         p.update(await request.form())
     if not valid_yemot_secret(p):
@@ -356,7 +364,7 @@ def report_call(p):
 
 @app.api_route("/report", methods=["GET", "POST"])
 async def report(request: Request):
-    p = dict(request.query_params)
+    p = dict(request.scope.get("state", {}).get("yemot_query_params", request.query_params))
     if request.method == "POST":
         p.update(await request.form())
     if not valid_yemot_secret(p):
