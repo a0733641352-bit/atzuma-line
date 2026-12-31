@@ -1,0 +1,9 @@
+fastapi
+uvicorn
+psycopg[binary]
+pyluach
+python-multipart
+tzdata
+httpx
+faster-whisper
+rapidfuzz
