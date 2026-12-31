@@ -147,8 +147,9 @@ def ask(msg, var, keys="1.2", digits=1):
 
 
 def record(msg, var, name):
-    # In Yemot API read syntax, the field before "record" is empty.
-    return f"read={say(msg)}={var},,record,/Atzuma,{name},,,,1,15"
+    # Yemot API recording syntax: yes,record,,filename,yes,yes,No.
+    filename = f"/Atzuma/{name}"
+    return f"read={say(msg)}={var},yes,record,,{filename},yes,yes,No"
 
 
 def valid_yemot_secret(params):
