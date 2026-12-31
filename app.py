@@ -1,4 +1,4 @@
-import csv, html, io, os, re, secrets, tempfile, threading
+import csv, html, io, logging, os, re, secrets, tempfile, threading
 from urllib.parse import parse_qs
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -12,6 +12,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, FileResponse, JSONResponse, PlainTextResponse
 from pyluach import dates
 from starlette.concurrency import run_in_threadpool
+
+# Yemot may send authentication secrets in the query string; disable Uvicorn access logs.
+logging.getLogger("uvicorn.access").disabled = True
 
 _found = {}
 TZ = ZoneInfo("Asia/Jerusalem")
