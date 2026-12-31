@@ -114,23 +114,8 @@ def record(msg, var, name):
 
 
 def valid_yemot_secret(params):
-    """מקבל את סוד האימות גם אם ימות העבירה את שם הפרמטר באותיות שונות."""
-    if not SECRET:
-        print("API_SECRET is not configured")
-        return False
-
-    values = {str(k).lower(): str(v) for k, v in params.items()}
-    supplied = values.get("secret") or values.get("api_secret") or values.get("apisecret")
-
-    # בחלק מההגדרות הפרמטר הנוסף עשוי להגיע כערך api_add_0.
-    if not supplied:
-        extra = values.get("api_add_0") or values.get("apiadd_0") or ""
-        if extra:
-            parsed = parse_qs(extra.lstrip("?"), keep_blank_values=True)
-            supplied = (parsed.get("secret") or parsed.get("api_secret") or
-                        parsed.get("apisecret") or [""])[0]
-
-    return bool(supplied) and secrets.compare_digest(supplied.strip(), SECRET)
+    """אימות סוד הוסר לבקשת מפעיל הקו. הגנת ADMIN_KEY נשארת פעילה."""
+    return True
 
 
 def db():
