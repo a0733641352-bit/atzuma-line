@@ -19,9 +19,7 @@ logging.getLogger("uvicorn.access").disabled = True
 logger = logging.getLogger("atzuma")
 logger.setLevel(logging.INFO)
 
-_found = {}
 TZ = ZoneInfo("Asia/Jerusalem")
-SECRET = os.getenv("API_SECRET", "").strip()
 ADMIN = os.getenv("ADMIN_KEY", "").strip()
 DB = os.getenv("DATABASE_URL", "").strip()
 MAX_PER_PHONE = 1  # חתימה אחת לכל מספר טלפון
@@ -58,7 +56,7 @@ async def safe_request_diagnostics(request: Request, call_next):
         logger.error("request_exception id=%s method=%s path=%s error_type=%s elapsed_ms=%s",
                      request_id, request.method, path, type(exc).__name__, elapsed_ms)
         raise
-YEMOT_TOKEN = os.environ["YEMOT_TOKEN"]
+YEMOT_TOKEN = os.getenv("YEMOT_TOKEN", "").strip()
 STREETS = list(dict.fromkeys(
     x.strip() for x in (Path(__file__).parent / "streets.txt").read_text(encoding="utf-8-sig").splitlines()
     if x.strip() and "B144" not in x and "מפות" not in x))
@@ -67,12 +65,19 @@ _model = None
 
 
 def transcribe(path, hint):
-    """מוריד הקלטה מימות המשיח ומתמלל אותה"""
+    """מוריד הקלטה מימות המשיח ומתמלל אותה. נקראת מתהליכי רקע בלבד."""
     global _model
+    if not YEMOT_TOKEN:
+        raise RuntimeError("YEMOT_TOKEN is not configured")
+    if not path or not isinstance(path, str):
+        raise ValueError("נתיב הקלטה חסר")
     if not path.lower().endswith(".wav"):
         path += ".wav"
-    r = httpx.get("https://www.call2all.co.il/ym/api/DownloadFile", timeout=15,
-                  params={"token": YEMOT_TOKEN, "path": "ivr2:/" + path.split(":")[-1].lstrip("/")})
+    relative = path.split(":")[-1].lstrip("/")
+    if ".." in Path(relative).parts:
+        raise ValueError("נתיב הקלטה לא תקין")
+    r = httpx.get("https://www.call2all.co.il/ym/api/DownloadFile", timeout=httpx.Timeout(15.0, connect=5.0),
+                  params={"token": YEMOT_TOKEN, "path": "ivr2:/" + relative})
     r.raise_for_status()
     if r.content[:4] != b"RIFF":
         raise ValueError("לא התקבל קובץ שמע")
@@ -92,17 +97,49 @@ def matches(heard):
 
 
 def fill_names():
-    """תמלול השמות אחרי סיום השיחה"""
+    """תמלול שמות ורחובות ברקע, אחרי שהשיחה כבר הסתיימה."""
     with db() as c:
-        rows = c.execute("SELECT call_id,first_rec,last_rec FROM signers WHERE first_name=''").fetchall()
-    for call_id, first, last in rows:
+        rows = c.execute(
+            "SELECT call_id,first_rec,last_rec,street_rec,first_name,last_name,street "
+            "FROM signers WHERE first_name='' OR last_name='' OR COALESCE(street,'')=''"
+        ).fetchall()
+    for call_id, first, last, street_rec, first_name, last_name, street in rows:
+        first_value, last_value, street_value = first_name or "", last_name or "", street or ""
         try:
-            a = transcribe(first, "שם פרטי")
-            b = transcribe(last, "שם משפחה")
-            with db() as c:
-                c.execute("UPDATE signers SET first_name=%s,last_name=%s WHERE call_id=%s", (a, b, call_id))
+            if not first_value and first:
+                first_value = transcribe(first, "שם פרטי")
+            if not last_value and last:
+                last_value = transcribe(last, "שם משפחה")
         except Exception as e:
-            print("transcribe failed", call_id, type(e).__name__)
+            logger.warning("background_name_transcription_failed error_type=%s", type(e).__name__)
+        try:
+            if not street_value and street_rec:
+                heard = transcribe(street_rec, "רחוב בבני ברק")
+                options = matches(heard)
+                if options:
+                    street_value = options[0]
+        except Exception as e:
+            logger.warning("background_street_transcription_failed error_type=%s", type(e).__name__)
+        if (first_value, last_value, street_value) != (first_name or "", last_name or "", street or ""):
+            with db() as c:
+                c.execute(
+                    "UPDATE signers SET first_name=%s,last_name=%s,street=%s WHERE call_id=%s",
+                    (first_value, last_value, street_value or None, call_id)
+                )
+
+    with db() as c:
+        reports = c.execute(
+            "SELECT call_id,recording FROM reports WHERE street='ממתין לתמלול' AND recording IS NOT NULL"
+        ).fetchall()
+    for call_id, recording in reports:
+        try:
+            heard = transcribe(recording, "רחוב בבני ברק")
+            options = matches(heard)
+            street_value = options[0] if options else "לבדיקה ידנית"
+            with db() as c:
+                c.execute("UPDATE reports SET street=%s WHERE call_id=%s", (street_value, call_id))
+        except Exception as e:
+            logger.warning("background_report_transcription_failed error_type=%s", type(e).__name__)
 
 
 def ask(msg, var, keys="1.2", digits=1):
@@ -110,7 +147,8 @@ def ask(msg, var, keys="1.2", digits=1):
 
 
 def record(msg, var, name):
-    return f"read={say(msg)}={var},no,record,/Atzuma,{name},,,,1,15"
+    # In Yemot API read syntax, the field before "record" is empty.
+    return f"read={say(msg)}={var},,record,/Atzuma,{name},,,,1,15"
 
 
 def valid_yemot_secret(params):
@@ -194,35 +232,13 @@ def handle(p):
     if "last" not in p:
         return record("כעת אמרו את שם המשפחה ובסיום הקישו סולמית", "last", call_id + "b")
 
-    street, rec = "", ""
-    for i in (1, 2, 3):
-        rv, cv = f"rec{i}", f"pick{i}"
-        if rv not in p:
-            intro = "לא זיהינו את שם הרחוב אמרו אותו שוב לאט ובבירור" if i > 1 and not _found.get(rec) else "אמרו את שם הרחוב או השכונה שבה אתם גרים"
-            return record(intro + " ובסיום הקישו סולמית",
-                          rv, f"{call_id}s{i}")
-        rec = p[rv]
-        if p.get(cv) == "0":
-            continue
-        # התוצאות חוזרות בבקשה הבאה, לכן שומרים אותן ולא מתמללים שוב
-        if rec not in _found:
-            try:
-                _found[rec] = matches(transcribe(rec, "רחוב בבני ברק: רבי עקיבא, חזון איש, ירושלים"))
-            except Exception as e:
-                print("street failed", type(e).__name__, getattr(getattr(e, "response", None), "status_code", ""))
-                _found[rec] = None  # תקלה טכנית
-        options = _found[rec]
-        if options is None:
-            break  # ממשיכים למספר הבית, ההקלטה נשמרת
-        if not options:
-            continue  # מקליטים שוב בלי צורך בהקשה
-        keys = [str(n) for n in range(len(options) + 1)]
-        if cv not in p:
-            menu = "\n".join(f"ל{clean(o)} הקישו {n}" for n, o in enumerate(options, 1))
-            return ask(menu + "\nלהקלטה מחדש הקישו 0", cv, ".".join(keys))
-        if p[cv] in keys:
-            street = options[int(p[cv]) - 1]
-        break
+    if "rec1" not in p:
+        return record("אמרו את שם הרחוב או השכונה שבה אתם גרים ובסיום הקישו סולמית",
+                      "rec1", f"{call_id}s1")
+    # Do not download or transcribe audio during a live phone request.
+    # Recognition is performed after the signature is saved, in a background thread.
+    rec = p.get("rec1", "")
+    street = ""
 
     if "house" not in p:
         return ask("הקישו את מספר הבית ובסיום הקישו סולמית", "house", "", 4)
@@ -399,14 +415,14 @@ def report_call(p):
         return ask("כמה רכבים ראיתם\nהקישו מספר ובסיום סולמית", "cars", "", 2)
     if not (p["hour"].isdigit() and int(p["hour"]) < 24 and p["cars"].isdigit() and int(p["cars"]) > 0):
         return bye("הנתונים אינם תקינים נסו שוב")
-    try:
-        found = matches(transcribe(p["street"], "רחוב בבני ברק"))
-    except Exception as e:
-        print("report transcribe failed", type(e).__name__)
-        found = []
     with db() as c:
+        c.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (phone,))
+        n = c.execute("SELECT count(*) FROM reports WHERE phone=%s AND created > now() - interval '1 day'",
+                      (phone,)).fetchone()[0]
+        if n >= 3:
+            return bye("ממספר זה כבר נקלטו הדיווחים להיום תודה רבה")
         c.execute("INSERT INTO reports VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
-                  (call_id, phone, found[0] if found else "לבדיקה ידנית",
+                  (call_id, phone, "ממתין לתמלול",
                    int(p["hour"]), int(p["cars"]), p["street"]))
     start_backup()
     return bye("הדיווח נקלט תודה רבה")
@@ -481,5 +497,17 @@ def backup_to_yemot():
         print("yemot backup failed", type(e).__name__)
 
 
+_backup_lock = threading.Lock()
+
+def _backup_worker():
+    if not _backup_lock.acquire(blocking=False):
+        logger.info("backup_skipped reason=already_running")
+        return
+    try:
+        backup_to_yemot()
+    finally:
+        _backup_lock.release()
+
+
 def start_backup():
-    threading.Thread(target=backup_to_yemot, daemon=True).start()
+    threading.Thread(target=_backup_worker, daemon=True, name="yemot-backup").start()
