@@ -1,4 +1,5 @@
 import csv, html, io, os, re, secrets, tempfile, threading
+from urllib.parse import parse_qs
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -14,7 +15,9 @@ from starlette.concurrency import run_in_threadpool
 
 _found = {}
 TZ = ZoneInfo("Asia/Jerusalem")
-SECRET, ADMIN, DB = os.environ["API_SECRET"], os.environ["ADMIN_KEY"], os.environ["DATABASE_URL"]
+SECRET = os.getenv("API_SECRET", "").strip()
+ADMIN = os.getenv("ADMIN_KEY", "").strip()
+DB = os.getenv("DATABASE_URL", "").strip()
 MAX_PER_PHONE = 1  # חתימה אחת לכל מספר טלפון
 MONTHS = "ינואר פברואר מרץ אפריל מאי יוני יולי אוגוסט ספטמבר אוקטובר נובמבר דצמבר".split()
 PETITION = (Path(__file__).parent / "petition.txt").read_text(encoding="utf-8")
@@ -73,6 +76,26 @@ def ask(msg, var, keys="1.2", digits=1):
 
 def record(msg, var, name):
     return f"read={say(msg)}={var},no,record,/Atzuma,{name},,,,1,15"
+
+
+def valid_yemot_secret(params):
+    """מקבל את סוד האימות גם אם ימות העבירה את שם הפרמטר באותיות שונות."""
+    if not SECRET:
+        print("API_SECRET is not configured")
+        return False
+
+    values = {str(k).lower(): str(v) for k, v in params.items()}
+    supplied = values.get("secret") or values.get("api_secret") or values.get("apisecret")
+
+    # בחלק מההגדרות הפרמטר הנוסף עשוי להגיע כערך api_add_0.
+    if not supplied:
+        extra = values.get("api_add_0") or values.get("apiadd_0") or ""
+        if extra:
+            parsed = parse_qs(extra.lstrip("?"), keep_blank_values=True)
+            supplied = (parsed.get("secret") or parsed.get("api_secret") or
+                        parsed.get("apisecret") or [""])[0]
+
+    return bool(supplied) and secrets.compare_digest(supplied.strip(), SECRET)
 
 
 def db():
@@ -209,7 +232,7 @@ async def yemot(request: Request):
     p = dict(request.query_params)
     if request.method == "POST":
         p.update(await request.form())
-    if not secrets.compare_digest(p.get("secret", "").encode(), SECRET.encode()):
+    if not valid_yemot_secret(p):
         return PlainTextResponse("forbidden", 403)
     if p.get("hangup") == "yes":
         return PlainTextResponse("ok")
@@ -336,7 +359,7 @@ async def report(request: Request):
     p = dict(request.query_params)
     if request.method == "POST":
         p.update(await request.form())
-    if not secrets.compare_digest(p.get("secret", "").encode(), SECRET.encode()):
+    if not valid_yemot_secret(p):
         return PlainTextResponse("forbidden", 403)
     if p.get("hangup") == "yes":
         return PlainTextResponse("ok")
