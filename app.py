@@ -157,7 +157,9 @@ def valid_yemot_secret(params):
 
 
 def db():
-    return psycopg.connect(DB)
+    if not DB:
+        raise RuntimeError("DATABASE_URL is not configured")
+    return psycopg.connect(DB, connect_timeout=5)
 
 
 @app.on_event("startup")
@@ -304,7 +306,8 @@ async def yemot(request: Request):
         return PlainTextResponse(answer)
     except Exception as exc:
         logger.error("ivr_handler_failed id=%s error_type=%s", request_id, type(exc).__name__)
-        return PlainTextResponse("temporary server error", 500)
+        # Always return a valid Yemot command; a plain 500 body is not an IVR instruction.
+        return PlainTextResponse(bye("אירעה תקלה זמנית במערכת נא לנסות שוב מאוחר יותר"))
 
 
 @app.get("/health")
@@ -421,9 +424,12 @@ def report_call(p):
                       (phone,)).fetchone()[0]
         if n >= 3:
             return bye("ממספר זה כבר נקלטו הדיווחים להיום תודה רבה")
-        c.execute("INSERT INTO reports VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
-                  (call_id, phone, "ממתין לתמלול",
-                   int(p["hour"]), int(p["cars"]), p["street"]))
+        c.execute(
+            "INSERT INTO reports(call_id,phone,street,hour,cars,recording) "
+            "VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
+            (call_id, phone, "ממתין לתמלול",
+             int(p["hour"]), int(p["cars"]), p["street"])
+        )
     start_backup()
     return bye("הדיווח נקלט תודה רבה")
 
@@ -447,7 +453,7 @@ async def report(request: Request):
         return PlainTextResponse(answer)
     except Exception as exc:
         logger.error("ivr_handler_failed id=%s path=/report error_type=%s", request_id, type(exc).__name__)
-        return PlainTextResponse("temporary server error", 500)
+        return PlainTextResponse(bye("אירעה תקלה זמנית בדיווח נא לנסות שוב מאוחר יותר"))
 
 
 @app.get("/summary")
