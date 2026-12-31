@@ -138,6 +138,10 @@ def say(text):
     for line in filter(None, map(clean, text.splitlines())):
         num = "000" if line == "§" else PROMPTS.get(line)
         out.append(f"f-/Atzuma/prompts/{num}" if num in RECORDED else "t-" + line)
+    # ימות המשיח דורשת תו פיסוק בסוף טקסט TTS שמוחזר מתשובת API.
+    # clean() מסיר סימני פיסוק, לכן מוסיפים נקודה לקטע TTS האחרון לאחר הניקוי.
+    if out and out[-1].startswith("t-"):
+        out[-1] += "."
     return ".".join(out)
 
 
