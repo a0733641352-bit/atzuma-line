@@ -13,8 +13,11 @@ from fastapi.responses import HTMLResponse, FileResponse, JSONResponse, PlainTex
 from pyluach import dates
 from starlette.concurrency import run_in_threadpool
 
-# Yemot may send authentication secrets in the query string; disable Uvicorn access logs.
+# Safe operational diagnostics. Never log query values, form values, headers, phone numbers,
+# call IDs, recordings, authentication secrets, or personal data.
 logging.getLogger("uvicorn.access").disabled = True
+logger = logging.getLogger("atzuma")
+logger.setLevel(logging.INFO)
 
 _found = {}
 TZ = ZoneInfo("Asia/Jerusalem")
@@ -28,12 +31,33 @@ app = FastAPI()
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["GET", "POST"], allow_headers=["Content-Type"])
 
 @app.middleware("http")
-async def hide_yemot_secrets_from_access_log(request: Request, call_next):
-    # שומרים את הפרמטרים בזיכרון הבקשה ומסתירים את query string מלוג הגישה של Uvicorn.
-    if request.url.path in ("/yemot", "/report") and request.scope.get("query_string"):
-        request.scope.setdefault("state", {})["yemot_query_params"] = dict(request.query_params)
+async def safe_request_diagnostics(request: Request, call_next):
+    started = __import__("time").monotonic()
+    request_id = secrets.token_hex(6)
+    path = request.url.path
+    is_ivr = path in ("/yemot", "/report")
+    if is_ivr:
+        # Preserve query parameters for the handler, but remove them from Uvicorn access logs.
+        query = dict(request.query_params)
+        request.scope.setdefault("state", {})["yemot_query_params"] = query
         request.scope["query_string"] = b""
-    return await call_next(request)
+        request.scope["state"]["diagnostic_request_id"] = request_id
+        logger.info("ivr_request_start id=%s method=%s path=%s content_type=%s query_keys=%s",
+                    request_id, request.method, path,
+                    request.headers.get("content-type", "none"),
+                    ",".join(sorted(str(k)[:40] for k in query.keys())[:40]) or "none")
+    try:
+        response = await call_next(request)
+        elapsed_ms = round((__import__("time").monotonic() - started) * 1000)
+        if is_ivr:
+            logger.info("ivr_request_end id=%s method=%s path=%s status=%s elapsed_ms=%s",
+                        request_id, request.method, path, response.status_code, elapsed_ms)
+        return response
+    except Exception as exc:
+        elapsed_ms = round((__import__("time").monotonic() - started) * 1000)
+        logger.error("request_exception id=%s method=%s path=%s error_type=%s elapsed_ms=%s",
+                     request_id, request.method, path, type(exc).__name__, elapsed_ms)
+        raise
 YEMOT_TOKEN = os.environ["YEMOT_TOKEN"]
 STREETS = list(dict.fromkeys(
     x.strip() for x in (Path(__file__).parent / "streets.txt").read_text(encoding="utf-8-sig").splitlines()
@@ -242,16 +266,50 @@ def handle(p):
     return bye("חתימתכם נקלטה בהצלחה\nתודה רבה ויהי רצון שנזכה לשמירת השבת כהלכתה\n" + count_line())
 
 
-@app.api_route("/yemot", methods=["GET", "POST"])
-async def yemot(request: Request):
+async def _read_ivr_params(request: Request):
+    # GET query and POST form are both supported; values stay in memory only.
     p = dict(request.scope.get("state", {}).get("yemot_query_params", request.query_params))
     if request.method == "POST":
-        p.update(await request.form())
-    if not valid_yemot_secret(p):
+        form = await request.form()
+        p.update({str(k): str(v) for k, v in form.items()})
+    return p
+
+
+@app.api_route("/yemot", methods=["GET", "POST"])
+async def yemot(request: Request):
+    request_id = request.scope.get("state", {}).get("diagnostic_request_id", "unknown")
+    try:
+        p = await _read_ivr_params(request)
+    except Exception as exc:
+        logger.error("ivr_body_parse_failed id=%s error_type=%s", request_id, type(exc).__name__)
+        return PlainTextResponse("bad request", 400)
+
+    valid = valid_yemot_secret(p)
+    keys = ",".join(sorted(str(k)[:40] for k in p.keys())[:40]) or "none"
+    if not valid:
+        logger.warning("ivr_auth_rejected id=%s path=/yemot method=%s keys=%s",
+                       request_id, request.method, keys)
         return PlainTextResponse("forbidden", 403)
+
+    logger.info("ivr_auth_accepted id=%s path=/yemot method=%s keys=%s has_phone=%s has_call_id=%s",
+                request_id, request.method, keys,
+                bool(p.get("ApiPhone") or p.get("Phone")),
+                bool(p.get("ApiCallId")))
     if p.get("hangup") == "yes":
         return PlainTextResponse("ok")
-    return PlainTextResponse(await run_in_threadpool(handle, p))
+    try:
+        answer = await run_in_threadpool(handle, p)
+        logger.info("ivr_handler_completed id=%s response_chars=%s", request_id, len(answer))
+        return PlainTextResponse(answer)
+    except Exception as exc:
+        logger.error("ivr_handler_failed id=%s error_type=%s", request_id, type(exc).__name__)
+        return PlainTextResponse("temporary server error", 500)
+
+
+@app.get("/health")
+def health():
+    # Liveness only: does not expose configuration, credentials, or database contents.
+    return {"status": "ok"}
 
 
 @app.get("/")
@@ -371,14 +429,24 @@ def report_call(p):
 
 @app.api_route("/report", methods=["GET", "POST"])
 async def report(request: Request):
-    p = dict(request.scope.get("state", {}).get("yemot_query_params", request.query_params))
-    if request.method == "POST":
-        p.update(await request.form())
+    request_id = request.scope.get("state", {}).get("diagnostic_request_id", "unknown")
+    try:
+        p = await _read_ivr_params(request)
+    except Exception as exc:
+        logger.error("ivr_body_parse_failed id=%s path=/report error_type=%s", request_id, type(exc).__name__)
+        return PlainTextResponse("bad request", 400)
     if not valid_yemot_secret(p):
+        logger.warning("ivr_auth_rejected id=%s path=/report method=%s", request_id, request.method)
         return PlainTextResponse("forbidden", 403)
     if p.get("hangup") == "yes":
         return PlainTextResponse("ok")
-    return PlainTextResponse(await run_in_threadpool(report_call, p))
+    try:
+        answer = await run_in_threadpool(report_call, p)
+        logger.info("ivr_handler_completed id=%s path=/report response_chars=%s", request_id, len(answer))
+        return PlainTextResponse(answer)
+    except Exception as exc:
+        logger.error("ivr_handler_failed id=%s path=/report error_type=%s", request_id, type(exc).__name__)
+        return PlainTextResponse("temporary server error", 500)
 
 
 @app.get("/summary")
